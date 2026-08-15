@@ -1,23 +1,45 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Cache } from '@nestjs/cache-manager';
 import { Prisma } from '../../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateNoticiaDto } from './dto/create-noticia.dto';
 import { UpdateNoticiaDto } from './dto/update-noticia.dto';
 import { ListNoticiasDto } from './dto/list-noticia.dto';
+import { FindAllNoticiasResponseDto } from './dto/find-all-noticias-response.dto';
+
+const LIST_CACHE_PREFIX = 'noticias:list';
 
 @Injectable()
 export class NoticiaService {
-  constructor(private readonly prisma: PrismaService) { }
+  private readonly logger = new Logger(NoticiaService.name);
 
-  create(createNoticiaDto: CreateNoticiaDto) {
-    return this.prisma.noticia.create({ data: createNoticiaDto });
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: Cache,
+  ) { }
+
+  async create(createNoticiaDto: CreateNoticiaDto) {
+    const noticia = await this.prisma.noticia.create({ data: createNoticiaDto });
+
+    await this.invalidateListCache();
+
+    return noticia;
   }
 
   async findAll(queryDto: ListNoticiasDto) {
+    const start = Date.now();
+
     const page = queryDto.page || 1;
     const limit = queryDto.limit || 10;
     const titulo = queryDto.titulo;
     const descricao = queryDto.descricao;
+
+    const cacheKey = this.buildListCacheKey({ page, limit, titulo, descricao });
+    const cached = await this.cache.get<FindAllNoticiasResponseDto>(cacheKey);
+    if (cached) {
+      this.logger.debug(`cache HIT ${cacheKey} (${Date.now() - start}ms)`);
+      return cached;
+    }
 
     const skip = (page - 1) * limit;
     const take = limit;
@@ -54,7 +76,7 @@ export class NoticiaService {
     const hasNextPage = page < totalPages;
     const hasPreviousPage = page > 1;
 
-    return {
+    const result = {
       data,
       metadata: {
         total,
@@ -65,6 +87,12 @@ export class NoticiaService {
         hasPreviousPage,
       },
     };
+
+    await this.cache.set(cacheKey, result);
+
+    this.logger.debug(`cache MISS ${cacheKey} (${Date.now() - start}ms)`);
+
+    return result;
   }
 
 
@@ -81,15 +109,36 @@ export class NoticiaService {
   async update(id: number, updateNoticiaDto: UpdateNoticiaDto) {
     await this.findOne(id);
 
-    return this.prisma.noticia.update({
+    const noticia = await this.prisma.noticia.update({
       where: { id },
       data: updateNoticiaDto,
     });
+
+    await this.invalidateListCache();
+
+    return noticia;
   }
 
   async remove(id: number) {
     await this.findOne(id);
 
     await this.prisma.noticia.delete({ where: { id } });
+
+    await this.invalidateListCache();
+  }
+
+  private buildListCacheKey(params: {
+    page: number;
+    limit: number;
+    titulo?: string;
+    descricao?: string;
+  }) {
+    return `${LIST_CACHE_PREFIX}:page=${params.page}:limit=${params.limit}:titulo=${params.titulo ?? ''}:descricao=${params.descricao ?? ''}`;
+  }
+
+  // Qualquer escrita pode afetar total/páginas/ordem de qualquer combinação de filtros já cacheada,
+  // então limpamos o cache inteiro em vez de tentar rastrear cada chave individualmente.
+  private async invalidateListCache() {
+    await this.cache.clear();
   }
 }
