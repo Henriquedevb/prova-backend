@@ -10,6 +10,7 @@
 - **ORM**: Prisma (com suporte a migrations e geração automática de tipos)
 - **Banco de Dados**: PostgreSQL 15+ (containerizado via Docker)
 - **Testes**: Jest com testes BDD (Given-When-Then)
+- **Cache**: `@nestjs/cache-manager` (store em memória, pronto para trocar por Redis)
 - **Orquestração**: Docker Compose
 - **Linter/Formatter**: ESLint
 
@@ -32,7 +33,10 @@ root/
 │   │   ├── noticia.service.ts    # Lógica de negócios (use cases)
 │   │   └── dto/                  # Data Transfer Objects (validação de payload)
 │   │       ├── create-noticia.dto.ts
-│   │       └── update-noticia.dto.ts
+│   │       ├── update-noticia.dto.ts
+│   │       ├── list-noticia.dto.ts               # Query params de paginação/filtro
+│   │       ├── noticia-response.dto.ts           # Whitelist dos campos de saída
+│   │       └── find-all-noticias-response.dto.ts # Envelope { data, metadata }
 │   └── prisma/                   # Camada de acesso a dados
 │       ├── prisma.module.ts      # Módulo Prisma (DI)
 │       └── prisma.service.ts     # Serviço singleton Prisma
@@ -142,13 +146,14 @@ health() { return { status: 'ok' }; }
 #### 8. **Suporte a Múltiplas Instâncias**
 - Docker Compose pronto para escalar API horizontalmente
 - Pool de conexões Prisma gerencia múltiplas conexões ao BD
-- Stateless (sem sessões em memória)
+- Stateless quanto a sessões; **exceção**: o cache de listagem (item 9) hoje vive em memória por instância — ao escalar horizontalmente, cada instância teria seu próprio cache, não compartilhado. Trocar o store por Redis resolve isso sem mudar a lógica do service
 
-#### 9. **Caching e Performance**
-Pronto para adicionar:
-- Decorador `@Cacheable()` em services
-- Redis para cache distribuído
-- Compressão gzip em respostas HTTP
+#### 9. **Caching e Performance** ✅ Implementado
+- `@nestjs/cache-manager` registrado globalmente em `app.module.ts` (store em memória, TTL de 30s)
+- `NoticiaService.findAll` cacheia o resultado por combinação de `page` + `limit` + `titulo` + `descricao` — cada combinação de filtros tem sua própria chave
+- Cache é invalidado (`cache.clear()`) em qualquer `create`, `update` ou `remove`, para nunca servir uma listagem desatualizada
+- Logs de `cache HIT`/`cache MISS` com tempo de resposta em ms (`docker compose logs -f api`), úteis para visualizar o ganho de performance
+- Próximo passo natural para produção: trocar o store em memória por Redis (`@keyv/redis`) para cache compartilhado entre instâncias
 
 #### 10. **Monitoramento e Observabilidade**
 Infraestrutura preparada para:
@@ -177,13 +182,11 @@ DATABASE_URL=postgresql://postgres:postgres@localhost:5432/news
 # Servidor
 PORT=3000
 NODE_ENV=development
-
-# Caching (opcional, para recurso 9)
-REDIS_URL=redis://localhost:6379
-CACHE_TTL=300  # segundos
 ```
 
 **Nota**: Em Docker Compose, use `db` como hostname (não `localhost`).
+
+**Nota sobre cache**: o cache de listagem (item 9) usa store em memória e TTL fixo (30s), configurado direto em `app.module.ts` — não depende de variável de ambiente nem de Redis rodando. Se um dia trocar por Redis, aí sim entraria uma `REDIS_URL`.
 
 ### Estrutura do Banco de Dados
 
@@ -207,7 +210,7 @@ CREATE TABLE "Noticia" (
 
 | Método | Endpoint | Descrição | Status |
 |--------|----------|-----------|--------|
-| `GET` | `/noticias` | Listar todas as notícias | ✅ |
+| `GET` | `/noticias` | Listar notícias (paginado, com filtro e cache) | ✅ |
 | `POST` | `/noticias` | Criar nova notícia | ✅ |
 | `GET` | `/noticias/:id` | Obter notícia por ID | ✅ |
 | `PATCH` | `/noticias/:id` | Atualizar notícia | ✅ |
@@ -237,8 +240,44 @@ curl -X POST http://localhost:3000/noticias \
 ```
 
 #### Listar Notícias com Paginação e Filtro
+
+| Query param | Tipo | Padrão | Descrição |
+|---|---|---|---|
+| `page` | number | `1` | página atual (mínimo 1) |
+| `limit` | number | `10` | itens por página (1 a 100) |
+| `titulo` | string | - | filtro parcial, case-insensitive |
+| `descricao` | string | - | filtro parcial, case-insensitive |
+
 ```bash
-curl http://localhost:3000/noticias?page=1&limit=10&titulo=backend
+curl "http://localhost:3000/noticias?page=1&limit=10&titulo=backend"
+```
+
+**Resposta (200 OK)**:
+```json
+{
+  "data": [
+    {
+      "id": 1,
+      "titulo": "Título da Notícia",
+      "descricao": "Descrição detalhada da notícia",
+      "createdAt": "2026-08-15T10:30:00Z",
+      "updatedAt": "2026-08-15T10:30:00Z"
+    }
+  ],
+  "metadata": {
+    "total": 42,
+    "limit": 10,
+    "page": 1,
+    "totalPages": 5,
+    "hasNextPage": true,
+    "hasPreviousPage": false
+  }
+}
+```
+
+O resultado dessa consulta é cacheado por 30s (chave = combinação de `page`+`limit`+`titulo`+`descricao`). Qualquer `POST`/`PATCH`/`DELETE` invalida o cache imediatamente. Para acompanhar `cache HIT`/`cache MISS` e o tempo de resposta de cada chamada:
+```bash
+docker compose logs -f api
 ```
 
 #### Atualizar Notícia
@@ -486,7 +525,8 @@ DATABASE_URL=postgresql://postgres:postgres@db:5432/news
 - [ ] Documentação Swagger/OpenAPI
 
 ### Médio Prazo
-- [ ] Caching com Redis
+- [x] Caching da listagem de notícias (em memória, com invalidação em escritas)
+- [ ] Trocar store do cache por Redis (cache compartilhado entre instâncias)
 - [ ] Fila de processamento assíncrono
 - [ ] Monitoramento com Prometheus
 - [ ] CI/CD com GitHub Actions
